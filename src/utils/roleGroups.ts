@@ -18,7 +18,7 @@ export const roleGroups: Record<string, string[]> = {
     "Frontend Developer",
     "Backend Developer",
     "Full Stack Developer",
-    "Software Developer",
+    "Software Engineer",
   ],
   "DevOps Engineer": [
     "Site Reliability Engineer",
