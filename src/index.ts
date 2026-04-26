@@ -7,15 +7,6 @@ app.use(express.json());
 
 app.use("/api/inngest", serve({ client: inngest, functions }));
 
-app.get("/api/hello", async (_req, res, next) => {
-  await inngest
-    .send({
-      name: "test/hello.world",
-      data: { email: "testUser@example.com" },
-    })
-    .catch((err) => next(err));
-  res.json({ message: "Event sent!" });
-});
 
 app.get("/api/scrape", async (_req, res, next) => {
   await inngest
