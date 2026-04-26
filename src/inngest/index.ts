@@ -1,7 +1,15 @@
 import { Inngest } from "inngest";
-import { getJobData, saveOxylabsJobs, type SaveOxylabsJobInput } from "../jobs.js";
+import {
+  getJobData,
+  saveOxylabsJobs,
+  type SaveOxylabsJobInput,
+} from "../jobs.js";
 import { buildSearchUrls, type JobSource } from "../utils/buildSearchUrls.js";
-import { chunkArray, flattenSearchUrls, toPositiveInt } from "../utils/inngest/helpers.js";
+import {
+  chunkArray,
+  flattenSearchUrls,
+  toPositiveInt,
+} from "../utils/inngest/helpers.js";
 
 export const inngest = new Inngest({ id: "projectr-scraping" });
 
@@ -31,7 +39,9 @@ type OxylabsBatchResponse = {
 const scrapeJobs = inngest.createFunction(
   { id: "scrape-jobs", triggers: [{ event: "projectr/scrape.jobs" }] },
   async ({ event, step }) => {
-    const cronJobId = String((event.data as { cronJobId?: string } | undefined)?.cronJobId ?? event.id);
+    const cronJobId = String(
+      (event.data as { cronJobId?: string } | undefined)?.cronJobId ?? event.id,
+    );
 
     // ── Step 1 ── Fetch unique job roles + active job boards from the API.
     const data = (await step.run("fetch-job-data", async () => {
@@ -106,7 +116,8 @@ const scrapeOxylabsBatch = inngest.createFunction(
     triggers: [{ event: "projectr/scrape.oxylabs.batch" }],
   },
   async ({ event, step }) => {
-    const { batchIndex, totalBatches, urls } = event.data as ScrapeBatchEventData;
+    const { batchIndex, totalBatches, urls } =
+      event.data as ScrapeBatchEventData;
     const { cronJobId } = event.data as ScrapeBatchEventData;
 
     const username = process.env.OXYLABS_USERNAME;
@@ -114,32 +125,40 @@ const scrapeOxylabsBatch = inngest.createFunction(
     const source = process.env.OXYLABS_SOURCE ?? "google";
 
     if (!username || !password) {
-      throw new Error("Missing environment variables OXYLABS_USERNAME or OXYLABS_PASSWORD");
+      throw new Error(
+        "Missing environment variables OXYLABS_USERNAME or OXYLABS_PASSWORD",
+      );
     }
 
-    const responseJson = await step.run(`submit-batch-${batchIndex}`, async () => {
-      const response = await fetch("https://data.oxylabs.io/v1/queries/batch", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`,
-        },
-        body: JSON.stringify({
-          source,
-          url: urls,
-          parse: true,
-        }),
-      });
-
-      if (!response.ok) {
-        const body = await response.text();
-        throw new Error(
-          `Oxylabs batch request failed for batch ${batchIndex}/${totalBatches}: ${response.status} ${body}`,
+    const responseJson = await step.run(
+      `submit-batch-${batchIndex}`,
+      async () => {
+        const response = await fetch(
+          "https://data.oxylabs.io/v1/queries/batch",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`,
+            },
+            body: JSON.stringify({
+              source,
+              url: urls,
+              parse: true,
+            }),
+          },
         );
-      }
 
-      return (await response.json()) as OxylabsBatchResponse;
-    });
+        if (!response.ok) {
+          const body = await response.text();
+          throw new Error(
+            `Oxylabs batch request failed for batch ${batchIndex}/${totalBatches}: ${response.status} ${body}`,
+          );
+        }
+
+        return (await response.json()) as OxylabsBatchResponse;
+      },
+    );
 
     const jobIds = (responseJson.queries ?? [])
       .map((query) => query.id)
@@ -148,7 +167,9 @@ const scrapeOxylabsBatch = inngest.createFunction(
     await step.run(`save-batch-${batchIndex}-jobs`, async () => {
       const now = Date.now();
       const jobsToSave: SaveOxylabsJobInput[] = (responseJson.queries ?? [])
-        .filter((query): query is OxylabsBatchQuery & { id: string } => Boolean(query.id))
+        .filter((query): query is OxylabsBatchQuery & { id: string } =>
+          Boolean(query.id),
+        )
         .map((query) => {
           const base: SaveOxylabsJobInput = {
             createdAt: now,
@@ -156,7 +177,9 @@ const scrapeOxylabsBatch = inngest.createFunction(
             cronJobId,
             oxylabsJobId: query.id,
             status:
-              query.status === "completed" || query.status === "faulted" ? query.status : "pending",
+              query.status === "completed" || query.status === "faulted"
+                ? query.status
+                : "pending",
           };
 
           if (query.query) {
