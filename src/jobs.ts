@@ -6,9 +6,24 @@ export type SaveOxylabsJobInput = {
   cronJobId: string;
   oxylabsJobId: string;
   status: "pending" | "completed" | "faulted";
+  jobBoard?: string;
   submittedQuery?: string;
   submittedUrl?: string;
   updatedAt: number;
+};
+
+export type OxylabsJobRow = {
+  oxylabsJobId: string;
+  status?: string;
+  jobBoard?: string;
+  submittedQuery?: string;
+  submittedUrl?: string;
+  [key: string]: unknown;
+};
+
+export type UpdateOxylabsJobStatusInput = {
+  oxylabsJobId: string;
+  status: "pending" | "completed" | "faulted";
 };
 
 export async function getJobData() {
@@ -62,3 +77,36 @@ export async function saveOxylabsJobs(inputs: SaveOxylabsJobInput[]) {
 
   return await response.json();
 }
+
+export async function updateOxylabsJobStatus(
+  input: UpdateOxylabsJobStatusInput,
+): Promise<OxylabsJobRow> {
+  const siteUrl = process.env.CONVEX_SITE_URL;
+  const apiKey = process.env.PROJECTR_API_SECRET;
+
+  if (!siteUrl || !apiKey) {
+    throw new Error("Missing environment variables CONVEX_SITE_URL or PROJECTR_API_SECRET");
+  }
+
+  const response = await fetch(`${siteUrl}/api/oxylabs-jobs`, {
+    method: "PATCH",
+    headers: {
+      "Content-Type": "application/json",
+      "x-api-key": apiKey,
+    },
+    body: JSON.stringify(input),
+  });
+
+  if (!response.ok) {
+    const body = await response.text();
+    throw new Error(`Failed to update Oxylabs job status: ${response.status} ${body}`);
+  }
+
+  const data = (await response.json()) as unknown;
+  if (!data || typeof data !== "object") {
+    throw new Error("Invalid response from Oxylabs jobs PATCH endpoint");
+  }
+
+  return data as OxylabsJobRow;
+}
+

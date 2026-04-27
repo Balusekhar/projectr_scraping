@@ -3,6 +3,8 @@ import {
   getJobData,
   saveOxylabsJobs,
   type SaveOxylabsJobInput,
+  updateOxylabsJobStatus,
+  type OxylabsJobRow,
 } from "../jobs.js";
 import { buildSearchUrls, type JobSource } from "../utils/buildSearchUrls.js";
 import {
@@ -35,6 +37,61 @@ type OxylabsBatchQuery = {
 type OxylabsBatchResponse = {
   queries?: OxylabsBatchQuery[];
 };
+
+type OxylabsCallbackReceivedEventData = {
+  id?: string;
+  status?: string;
+};
+
+type FetchParsedEventData = {
+  jobId: string;
+  status?: string;
+  row: OxylabsJobRow;
+};
+
+type NormaliseEventData = {
+  jobId: string;
+  query: string | null;
+  url: string | null;
+  organic: unknown[];
+  total_results_count: number;
+};
+
+function toDbStatus(status: string | undefined): "pending" | "completed" | "faulted" {
+  if (status === "faulted") {
+    return "faulted";
+  }
+  if (status === "done" || status === "completed") {
+    return "completed";
+  }
+  return "pending";
+}
+
+function deriveJobBoard(input?: string): string | undefined {
+  if (!input) {
+    return undefined;
+  }
+
+  const siteMatch = input.match(/site:([a-z0-9.-]+)/i);
+  const domain = siteMatch?.[1]?.toLowerCase();
+  if (!domain) {
+    return undefined;
+  }
+
+  if (domain.includes("greenhouse")) {
+    return "Greenhouse";
+  }
+  if (domain.includes("lever")) {
+    return "Lever";
+  }
+  if (domain.includes("ashby")) {
+    return "Ashby";
+  }
+
+  // Fallback to the root domain when board is not one of known providers.
+  const parts = domain.split(".");
+  return parts.length >= 2 ? parts[parts.length - 2] : domain;
+}
 
 const scrapeJobs = inngest.createFunction(
   { id: "scrape-jobs", triggers: [{ event: "projectr/scrape.jobs" }] },
@@ -123,11 +180,16 @@ const scrapeOxylabsBatch = inngest.createFunction(
     const username = process.env.OXYLABS_USERNAME;
     const password = process.env.OXYLABS_PASSWORD;
     const source = process.env.OXYLABS_SOURCE ?? "google";
+    const callbackUrl = process.env.OXYLABS_CALLBACK_URL;
 
     if (!username || !password) {
       throw new Error(
         "Missing environment variables OXYLABS_USERNAME or OXYLABS_PASSWORD",
       );
+    }
+
+    if (!callbackUrl) {
+      throw new Error("Missing environment variable OXYLABS_CALLBACK_URL");
     }
 
     const responseJson = await step.run(
@@ -145,6 +207,7 @@ const scrapeOxylabsBatch = inngest.createFunction(
               source,
               url: urls,
               parse: true,
+              callback_url: callbackUrl,
             }),
           },
         );
@@ -171,6 +234,7 @@ const scrapeOxylabsBatch = inngest.createFunction(
           Boolean(query.id),
         )
         .map((query) => {
+          const jobBoard = deriveJobBoard(query.query) ?? deriveJobBoard(query.url);
           const base: SaveOxylabsJobInput = {
             createdAt: now,
             updatedAt: now,
@@ -181,6 +245,10 @@ const scrapeOxylabsBatch = inngest.createFunction(
                 ? query.status
                 : "pending",
           };
+
+          if (jobBoard) {
+            base.jobBoard = jobBoard;
+          }
 
           if (query.query) {
             base.submittedQuery = query.query;
@@ -212,4 +280,159 @@ const scrapeOxylabsBatch = inngest.createFunction(
   },
 );
 
-export const functions = [scrapeJobs, scrapeOxylabsBatch];
+const processOxylabsCallback = inngest.createFunction(
+  {
+    id: "process-oxylabs-callback",
+    triggers: [{ event: "projectr/oxylabs.callback.received" }],
+  },
+  async ({ event, step }) => {
+    const { id: jobId, status } = event.data as OxylabsCallbackReceivedEventData;
+
+    if (!jobId) {
+      throw new Error("Missing Oxylabs job id in callback event data");
+    }
+
+    const row = await step.run("update-status-and-return-row", async () =>
+      updateOxylabsJobStatus({
+        oxylabsJobId: jobId,
+        status: toDbStatus(status),
+      }),
+    );
+
+    await step.run("fanout-callback-fetch-parsed-event", async () => {
+      await inngest.send({
+        name: "projectr/oxylabs.callback.fetch-parsed",
+        data: {
+          jobId,
+          status,
+          row,
+        },
+      });
+
+      console.log("[Oxylabs callback fanout] Dispatched parsed-result fetch", {
+        jobId,
+        status,
+        row,
+      });
+
+      return { jobId, status, row };
+    });
+
+    return { jobId, status };
+  },
+);
+
+const fetchParsedOxylabsResult = inngest.createFunction(
+  {
+    id: "fetch-parsed-oxylabs-result",
+    triggers: [{ event: "projectr/oxylabs.callback.fetch-parsed" }],
+  },
+  async ({ event, step }) => {
+    const { jobId, status, row } = event.data as FetchParsedEventData;
+
+    if (!jobId) {
+      throw new Error("Missing jobId for parsed result fetch");
+    }
+
+    const username = process.env.OXYLABS_USERNAME;
+    const password = process.env.OXYLABS_PASSWORD;
+
+    if (!username || !password) {
+      throw new Error(
+        "Missing environment variables OXYLABS_USERNAME or OXYLABS_PASSWORD",
+      );
+    }
+
+    const parsedResult = await step.run(`fetch-parsed-result-${jobId}`, async () => {
+      const response = await fetch(
+        `https://data.oxylabs.io/v1/queries/${jobId}/results?type=parsed`,
+        {
+          method: "GET",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`,
+          },
+        },
+      );
+
+      if (!response.ok) {
+        const body = await response.text();
+        throw new Error(
+          `Failed to fetch parsed Oxylabs result for job ${jobId}: ${response.status} ${body}`,
+        );
+      }
+
+      return await response.json();
+    });
+
+    const firstResult = (
+      parsedResult as {
+        job?: { query?: string; url?: string };
+        results?: Array<{
+          content?: { results?: { organic?: unknown[]; total_results_count?: number } };
+        }>;
+      }
+    )?.results?.[0];
+    const organic = firstResult?.content?.results?.organic ?? [];
+    const totalResultsCount = firstResult?.content?.results?.total_results_count ?? 0;
+    const query =
+      (parsedResult as { job?: { query?: string } })?.job?.query ?? row.submittedQuery ?? null;
+    const url =
+      (parsedResult as { job?: { url?: string } })?.job?.url ?? row.submittedUrl ?? null;
+
+    const fetchJobDetailsPayload: NormaliseEventData = {
+      jobId,
+      query,
+      url,
+      organic,
+      total_results_count: totalResultsCount,
+    };
+
+    await step.run(`fanout-fetch-job-details-${jobId}`, async () => {
+      await inngest.send({
+        name: "projectr/oxylabs.callback.fetch-job-details",
+        data: fetchJobDetailsPayload,
+      });
+      return fetchJobDetailsPayload;
+    });
+
+    console.log("[Oxylabs callback parsed] Parsed result", {
+      jobId,
+      status,
+      parsedResult,
+      row,
+    });
+
+    return {
+      jobId,
+      status,
+      parsedResult,
+      row,
+    };
+  },
+);
+
+const fetchJobDetails = inngest.createFunction(
+  {
+    id: "fetch-job-details",
+    triggers: [{ event: "projectr/oxylabs.callback.fetch-job-details" }],
+  },
+  async ({ event, step }) => {
+    const payload = event.data as NormaliseEventData;
+
+    await step.run("log-fetch-job-details-payload", async () => {
+      console.log("[Oxylabs callback fetch-job-details] Payload", payload);
+      return payload;
+    });
+
+    return payload;
+  },
+);
+
+export const functions = [
+  scrapeJobs,
+  scrapeOxylabsBatch,
+  processOxylabsCallback,
+  fetchParsedOxylabsResult,
+  fetchJobDetails,
+];
