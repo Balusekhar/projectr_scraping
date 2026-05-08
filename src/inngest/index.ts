@@ -12,6 +12,13 @@ import {
   flattenSearchUrls,
   toPositiveInt,
 } from "../utils/inngest/helpers.js";
+import { parseJobUrl } from "../utils/parseJobUrl.js";
+import type {
+  AshbyJob,
+  AshbyJobBoardResponse,
+} from "../jobTypes/ashby.js";
+import type { GreenhouseJob } from "../jobTypes/greenhouse.js";
+import type { LeverPosting } from "../jobTypes/lever.js";
 
 export const inngest = new Inngest({ id: "projectr-scraping" });
 
@@ -56,6 +63,32 @@ type NormaliseEventData = {
   organic: unknown[];
   total_results_count: number;
 };
+
+type GreenhouseFetchDetailsData = {
+  board: "greenhouse";
+  company: string;
+  jobId: string;
+  sourceUrl: string;
+};
+
+type LeverFetchDetailsData = {
+  board: "lever";
+  company: string;
+  jobId: string;
+  sourceUrl: string;
+};
+
+type AshbyFetchDetailsData = {
+  board: "ashby";
+  company: string;
+  jobIds: string[];
+  sourceUrls: string[];
+};
+
+type FetchExternalJobDetailsData =
+  | GreenhouseFetchDetailsData
+  | LeverFetchDetailsData
+  | AshbyFetchDetailsData;
 
 function toDbStatus(status: string | undefined): "pending" | "completed" | "faulted" {
   if (status === "faulted") {
@@ -425,7 +458,204 @@ const fetchJobDetails = inngest.createFunction(
       return payload;
     });
 
+    await step.run("dispatch-external-job-details", async () => {
+      const organicEntries = Array.isArray(payload.organic)
+        ? payload.organic
+        : [];
+
+      const greenhouseEvents: GreenhouseFetchDetailsData[] = [];
+      const leverEvents: LeverFetchDetailsData[] = [];
+      const ashbyByCompany = new Map<
+        string,
+        { jobIds: Set<string>; sourceUrls: string[] }
+      >();
+
+      for (const entry of organicEntries) {
+        const url = (entry as { url?: unknown })?.url;
+        if (typeof url !== "string") {
+          continue;
+        }
+
+        const parsed = parseJobUrl(url);
+        if (!parsed) {
+          console.warn(
+            "[fetch-job-details] Unrecognized URL, skipping",
+            { url },
+          );
+          continue;
+        }
+
+        if (parsed.board === "greenhouse") {
+          greenhouseEvents.push({
+            board: "greenhouse",
+            company: parsed.company,
+            jobId: parsed.jobId,
+            sourceUrl: url,
+          });
+        } else if (parsed.board === "lever") {
+          leverEvents.push({
+            board: "lever",
+            company: parsed.company,
+            jobId: parsed.jobId,
+            sourceUrl: url,
+          });
+        } else if (parsed.board === "ashby") {
+          const existing = ashbyByCompany.get(parsed.company) ?? {
+            jobIds: new Set<string>(),
+            sourceUrls: [],
+          };
+          existing.jobIds.add(parsed.jobId);
+          existing.sourceUrls.push(url);
+          ashbyByCompany.set(parsed.company, existing);
+        }
+      }
+
+      const events: { name: string; data: FetchExternalJobDetailsData }[] = [];
+
+      for (const data of greenhouseEvents) {
+        events.push({ name: "projectr/jobs.fetch-details", data });
+      }
+      for (const data of leverEvents) {
+        events.push({ name: "projectr/jobs.fetch-details", data });
+      }
+      for (const [company, { jobIds, sourceUrls }] of ashbyByCompany) {
+        events.push({
+          name: "projectr/jobs.fetch-details",
+          data: {
+            board: "ashby",
+            company,
+            jobIds: Array.from(jobIds),
+            sourceUrls,
+          },
+        });
+      }
+
+      if (events.length > 0) {
+        await inngest.send(events);
+      }
+
+      console.log("[fetch-job-details] Dispatched fetch-details events", {
+        jobId: payload.jobId,
+        greenhouse: greenhouseEvents.length,
+        lever: leverEvents.length,
+        ashbyCompanies: ashbyByCompany.size,
+        total: events.length,
+      });
+
+      return {
+        dispatched: events.length,
+        greenhouse: greenhouseEvents.length,
+        lever: leverEvents.length,
+        ashbyCompanies: ashbyByCompany.size,
+      };
+    });
+
     return payload;
+  },
+);
+
+const fetchExternalJobDetails = inngest.createFunction(
+  {
+    id: "fetch-external-job-details",
+    triggers: [{ event: "projectr/jobs.fetch-details" }],
+  },
+  async ({ event, step }) => {
+    const data = event.data as FetchExternalJobDetailsData;
+
+    if (data.board === "greenhouse") {
+      const result = await step.run(
+        `greenhouse-${data.company}-${data.jobId}`,
+        async (): Promise<GreenhouseJob> => {
+          const apiUrl = `https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(data.company)}/jobs/${encodeURIComponent(data.jobId)}`;
+          const response = await fetch(apiUrl);
+          if (!response.ok) {
+            const body = await response.text();
+            throw new Error(
+              `Greenhouse fetch failed for ${data.company}/${data.jobId}: ${response.status} ${body}`,
+            );
+          }
+          return (await response.json()) as GreenhouseJob;
+        },
+      );
+
+      console.log("[fetch-external-job-details] Greenhouse response", {
+        company: data.company,
+        jobId: data.jobId,
+        sourceUrl: data.sourceUrl,
+        result,
+      });
+
+      return {
+        board: data.board,
+        company: data.company,
+        jobId: data.jobId,
+        result,
+      };
+    }
+
+    if (data.board === "lever") {
+      const result = await step.run(
+        `lever-${data.company}-${data.jobId}`,
+        async (): Promise<LeverPosting> => {
+          const apiUrl = `https://api.lever.co/v0/postings/${encodeURIComponent(data.company)}/${encodeURIComponent(data.jobId)}?mode=json`;
+          const response = await fetch(apiUrl);
+          if (!response.ok) {
+            const body = await response.text();
+            throw new Error(
+              `Lever fetch failed for ${data.company}/${data.jobId}: ${response.status} ${body}`,
+            );
+          }
+          return (await response.json()) as LeverPosting;
+        },
+      );
+
+      console.log("[fetch-external-job-details] Lever response", {
+        company: data.company,
+        jobId: data.jobId,
+        sourceUrl: data.sourceUrl,
+        result,
+      });
+
+      return {
+        board: data.board,
+        company: data.company,
+        jobId: data.jobId,
+        result,
+      };
+    }
+
+    const result = await step.run(
+      `ashby-${data.company}`,
+      async (): Promise<AshbyJob[]> => {
+        const apiUrl = `https://api.ashbyhq.com/posting-api/job-board/${encodeURIComponent(data.company)}`;
+        const response = await fetch(apiUrl);
+        if (!response.ok) {
+          const body = await response.text();
+          throw new Error(
+            `Ashby fetch failed for ${data.company}: ${response.status} ${body}`,
+          );
+        }
+
+        const json = (await response.json()) as AshbyJobBoardResponse;
+        const wantedIds = new Set(data.jobIds);
+        return (json.jobs ?? []).filter((job) => wantedIds.has(job.id));
+      },
+    );
+
+    console.log("[fetch-external-job-details] Ashby filtered response", {
+      company: data.company,
+      jobIds: data.jobIds,
+      sourceUrls: data.sourceUrls,
+      matched: result.length,
+      result,
+    });
+
+    return {
+      board: data.board,
+      company: data.company,
+      jobIds: data.jobIds,
+      result,
+    };
   },
 );
 
@@ -435,4 +665,5 @@ export const functions = [
   processOxylabsCallback,
   fetchParsedOxylabsResult,
   fetchJobDetails,
+  fetchExternalJobDetails,
 ];
